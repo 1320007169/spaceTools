@@ -1,95 +1,99 @@
-# SpaceTools 评测部署手册（逐句执行）
+# SpaceTools 评测部署手册（2×A100 实战版，逐句执行）
 
-目标：在服务器上从零部署 SpaceTools，跑通官方 `run_eval.sh` 的 9 个 benchmark 评测。
+目标：在 **2×A100(80GB) 单节点服务器**上从零部署 SpaceTools，跑通评测。
 只做评测，不涉及训练，因此**不需要** `spacetools-sft` 环境。
 
-> 说明：以下命令按顺序逐句执行即可。每个代码块可整体复制，也可逐行粘贴。
-> 遇到 `#` 开头的是注释，可以不执行。
+本手册针对 2 卡机器，使用定制脚本 `run_eval_2gpu.sh`（官方 `run_eval.sh` 默认按 8 卡布局，2 卡会卡住）。
+
+> 说明：命令按顺序逐句执行。每个代码块可整体复制，也可逐行粘贴。`#` 开头是注释。
+> 全文把仓库根目录记作 `$REPO`，请先设好：`export REPO=/path/to/spaceTools`
 
 ---
 
-## 0. 前置条件
+## 0. 前置条件与已知兼容性
 
-- Linux + NVIDIA GPU（A100 80GB 推荐；评测时工具 actor 会占用 GPU，见步骤 6 的说明）
-- 已安装 conda（miniconda / anaconda）
-- CUDA 12.x 驱动（driver 535+）
-- 已安装 `git`、`git-lfs`、`wget`
-- 磁盘：conda 环境 ~50GB + 模型 checkpoint ~30GB + benchmark 数据（自动下载）
+- 硬件：2×A100(80GB) 单节点
+- 驱动：**535.x（`nvidia-smi` 显示 CUDA 12.2）即可**。官方要求 driver 535+，535.230 达标。
+  torch 2.9.1 自带 CUDA runtime，靠驱动 + cuda-compat 向前兼容，**驱动 12.2 跑 12.x runtime 没问题**。
+- 已安装 conda、`git`、`git-lfs`、`wget`
+- 磁盘：conda 环境 ~50GB + 模型 ~30GB + benchmark 数据（自动下载）
 
-先确认基础工具就位：
+检查基础工具：
 
 ```bash
-# 检查 conda / git / nvidia
 conda --version
 git --version
-git lfs version || (echo "需要安装 git-lfs" && exit 1)
-nvidia-smi
+git lfs version || echo "需要安装 git-lfs"
+nvidia-smi        # 看 GPU 数量与驱动版本
 ```
 
 ---
 
-## 1. 克隆仓库（含子模块）
+## 1. 克隆仓库（从你自己的仓库，无需 submodule）
 
-评测脚本在 `SpaceTools-RL` 子模块里，**必须**递归拉取子模块。
+本仓库已把三个子目录（RL/SFT/Toolshed）**内联为普通文件**，克隆后开箱即用，
+**不需要** `--recurse-submodules`。
 
 ```bash
-# 进入你想放代码的目录
-cd /path/to/your/workspace
+git clone https://github.com/1320007169/spaceTools.git
+cd spaceTools
+export REPO="$(pwd)"
 
-# 递归克隆（关键：--recurse-submodules）
-git clone --recurse-submodules https://github.com/spacetools/SpaceTools.git
-cd SpaceTools
+# 验证子目录是真实文件
+ls SpaceTools-RL/examples/toolshed/run_eval_2gpu.sh   # 2 卡评测脚本
+ls SpaceTools-Toolshed/install_tools/setup_tool_env.sh
 ```
 
-如果已经克隆过但子模块是空的（`SpaceTools-RL/`、`SpaceTools-Toolshed/`、`SpaceTools-SFT/` 目录为空），补拉子模块：
+若已克隆过、要更新到最新：
 
 ```bash
-cd /path/to/SpaceTools
-git submodule update --init --recursive
-```
-
-验证子模块非空：
-
-```bash
-ls SpaceTools-RL/examples/toolshed/          # 应能看到 run_eval.sh
-ls SpaceTools-Toolshed/install_tools/        # 应能看到 setup_tool_env.sh
+cd "$REPO"
+git pull origin main
 ```
 
 ---
 
-## 2. 创建 RL 环境（评测主环境）
+## 2. 初始化 conda（关键：避免 "run conda init" 报错）
+
+`setup_envs.sh` 内部用了 `conda activate`。若当前 shell 没初始化 conda，会报
+`CommandNotFoundError: Your shell has not been properly configured to use 'conda activate'`
+或 `run conda init before conda activate`。
+
+**每次新开终端，先执行这一行**让 `conda activate` 可用：
 
 ```bash
-cd /path/to/SpaceTools
-
-# 只创建 rl 环境（评测不需要 sft）
-bash setup_envs.sh rl
+eval "$(conda shell.bash hook)"
 ```
 
-> 注意：`setup_envs.sh` 里用了 `conda activate`。如果脚本报 “conda activate 无法使用”，
-> 先在当前 shell 初始化 conda 再跑：
-> ```bash
-> eval "$(conda shell.bash hook)"
-> bash setup_envs.sh rl
-> ```
+（一劳永逸可选：`conda init bash && source ~/.bashrc`，之后新终端自动生效。）
 
 ---
 
-## 3. 编译安装 flash-attn（必须在 GPU 节点上）
-
-flash-attn 需要在有 GPU + CUDA 的节点上现场编译，耗时约 20-45 分钟。
+## 3. 创建 RL 环境（评测主环境）
 
 ```bash
-# 确保当前在 GPU 节点（能跑 nvidia-smi）
-nvidia-smi
+eval "$(conda shell.bash hook)"    # 确保 conda 已初始化
+cd "$REPO"
+bash setup_envs.sh rl              # 只建 rl，评测用不到 sft
+```
 
-cd /path/to/SpaceTools
+> 若中途报过 conda 相关错、中断过：先执行第 2 步的 `eval` 再**重跑** `bash setup_envs.sh rl`。
+> conda 建环境是幂等的，已建部分会跳过，继续补装 pip 包，不会装坏。
+
+---
+
+## 4. 编译安装 flash-attn（必须在 GPU 节点，20-45 分钟）
+
+评测脚本用了 `attn_implementation=flash_attention_2`，flash-attn 是硬依赖。
+它现场编译；无 nvcc 时脚本会自动 `conda install cuda-toolkit=12.8`（编译用 12.8 toolkit
+可比驱动 12.2 新，运行时靠向前兼容，没问题）。
+
+```bash
+nvidia-smi                 # 确认在 GPU 节点
+cd "$REPO"
 bash install_flash_attn.sh rl
-```
 
-编译后重新升级 cudnn（flash-attn 安装可能把它降级，sglang 0.5.6 需要 9.15+）：
-
-```bash
+# flash-attn 可能把 cudnn 降级，装完重新升级
 eval "$(conda shell.bash hook)"
 conda activate spacetools-rl
 pip install nvidia-cudnn-cu12==9.16.0.29
@@ -98,171 +102,128 @@ conda deactivate
 
 ---
 
-## 4. 验证 RL 环境
+## 5. 创建 4 个工具环境（全部必需）
 
-```bash
-cd /path/to/SpaceTools
-bash test_envs.sh
-```
-
-> `test_envs.sh` 会同时测 sft 和 rl。因为我们没建 sft 环境，sft 部分会报错，属正常。
-> 只需确认 **spacetools-rl 部分** 输出：`verl OK`、`toolshed OK`、`ray=2.47.1`、`CUDA compute OK`。
-
-单独只验证 rl 环境：
-
-```bash
-conda run -n spacetools-rl python -c "
-import torch, transformers, verl, toolshed, ray
-print('torch', torch.__version__)
-print('transformers', transformers.__version__)
-print('ray', ray.__version__)
-print('cuda', torch.cuda.is_available(), torch.cuda.device_count())
-print('verl OK / toolshed OK')
-"
-```
-
----
-
-## 5. 创建各工具（Toolshed）conda 环境
-
-评测时工具通过 Toolshed 实时调用，每类工具在自己的 conda 环境里。
-`setup_tool_env.sh` 会从当前激活的环境探测 Python + Ray 版本，所以**先激活 `spacetools-rl`**。
+评测无论跑哪个 benchmark，Toolshed 都会一次性拉起全部工具 actor
+（roborefer/vlm/sam2/depth/bbox/vision_ops/grasp）。**缺任一环境 toolshed 起不来**，
+所以 4 个都要建。`setup_tool_env.sh` 从当前激活环境探测 Python+Ray，**先激活 rl**。
 
 ```bash
 eval "$(conda shell.bash hook)"
 conda activate spacetools-rl
-cd /path/to/SpaceTools/SpaceTools-Toolshed
+cd "$REPO/SpaceTools-Toolshed"
 
-# 逐个创建工具环境
 source install_tools/setup_tool_env.sh spacetools-tool-roborefer roborefer
 source install_tools/setup_tool_env.sh spacetools-tool-vlm       vlm
 source install_tools/setup_tool_env.sh spacetools-tool-bbox      bbox
 source install_tools/setup_tool_env.sh spacetools-tool-graspgen  graspgen
 
-cd /path/to/SpaceTools
+cd "$REPO"
 ```
-
-> `graspgen` 环境只有 BOP-ask Grasp（`bopgrasp`）benchmark 用到。
-> 如果不跑 grasp 相关评测，可以先跳过 graspgen 这一行以节省时间。
 
 ---
 
-## 6. 下载工具模型 checkpoint
+## 6. 下载模型与 checkpoint
 
-评测里工具 actor 需要两个模型（训练数据集 / benchmark 数据由脚本自动从 HuggingFace 下载，无需手动）。
-
-在仓库根目录建 `models/` 存放：
+benchmark 数据由评测脚本自动从 HuggingFace 下载，无需手动。
+只需手动下 2 个工具模型 + 1 个待评测 checkpoint。
 
 ```bash
-cd /path/to/SpaceTools
+cd "$REPO"
 mkdir -p models
-```
-
-### 6.1 RoboRefer-8B-SFT（视觉 grounding）
-
-```bash
-# 方式 A：huggingface-cli（推荐）
 conda run -n spacetools-rl pip install -U "huggingface_hub[cli]"
+
+# RoboRefer-8B-SFT（视觉 grounding 工具）
 conda run -n spacetools-rl huggingface-cli download Zhoues/RoboRefer-8B-SFT \
     --local-dir models/RoboRefer-8B-SFT
 
-# 方式 B：git lfs（二选一）
-# git lfs install
-# git clone https://huggingface.co/Zhoues/RoboRefer-8B-SFT models/RoboRefer-8B-SFT
-```
-
-### 6.2 depth_pro.pt（单目深度估计）
-
-```bash
+# depth_pro.pt（深度估计）
 wget https://ml-site.cdn-apple.com/models/depth-pro/depth_pro.pt -P models/
-```
 
----
-
-## 7. 下载待评测模型 checkpoint
-
-评测对象可以是你自己训练的 checkpoint，也可以用官方发布的预训练 checkpoint。
-
-```bash
-cd /path/to/SpaceTools
-
-# 官方预训练 checkpoint
+# 待评测 checkpoint（官方预训练；或换成你自己的）
 conda run -n spacetools-rl huggingface-cli download siyich/spacetools-ckpt \
     --local-dir models/spacetools-ckpt
 ```
 
 ---
 
-## 8. 设置环境变量
+## 7. 验证环境（官方脚本 + 补测漏项）
 
-以下变量被评测脚本使用。建议用绝对路径。
+官方 `test_envs.sh` 只测 sft/rl 主环境的核心 import，**不测 flash-attn、sglang、工具环境**，
+不完整。分两层验证：
 
 ```bash
-cd /path/to/SpaceTools
+# 第 1 层：官方脚本(会连带测 sft，报错忽略；只看 spacetools-rl 段)
+cd "$REPO"
+bash test_envs.sh 2>&1 | sed -n '/Testing spacetools-rl/,/Version alignment/p'
+```
 
-export ROBOREFER_MODEL="$(pwd)/models/RoboRefer-8B-SFT"
-export DEPTH_CHECKPOINT="$(pwd)/models/depth_pro.pt"
+```bash
+# 第 2 层：补测官方脚本漏掉的关键项
+conda run -n spacetools-rl python -c "import flash_attn; print('flash-attn', flash_attn.__version__)"
+conda run -n spacetools-rl python -c "import sglang; print('sglang OK')"
 
-# sglang 子进程需要能找到 libcudart / libcudnn，必须设置 LD_LIBRARY_PATH
+# 4 个工具环境都能 import toolshed
+for env in roborefer vlm bbox graspgen; do
+  echo "--- spacetools-tool-$env ---"
+  conda run -n spacetools-tool-$env python -c "import toolshed; print('OK')" 2>&1 | tail -1
+done
+```
+
+全部打印 OK / 版本号，才算环境就绪。
+
+---
+
+## 8. 设置环境变量
+
+```bash
+cd "$REPO"
+export ROBOREFER_MODEL="$REPO/models/RoboRefer-8B-SFT"
+export DEPTH_CHECKPOINT="$REPO/models/depth_pro.pt"
+
+# sglang 子进程需要找到 libcudart / libcudnn，必须设置
 CONDA_PREFIX_RL="$(conda info --base)/envs/spacetools-rl"
 export LD_LIBRARY_PATH="${CONDA_PREFIX_RL}/lib:${CONDA_PREFIX_RL}/lib/python3.11/site-packages/nvidia/cuda_runtime/lib:${CONDA_PREFIX_RL}/lib/python3.11/site-packages/nvidia/cudnn/lib:${LD_LIBRARY_PATH:-}"
 
-# 确认变量已设置
-echo "ROBOREFER_MODEL=$ROBOREFER_MODEL"
-echo "DEPTH_CHECKPOINT=$DEPTH_CHECKPOINT"
-ls "$ROBOREFER_MODEL" && ls -l "$DEPTH_CHECKPOINT"
+echo "$ROBOREFER_MODEL"; ls "$ROBOREFER_MODEL" >/dev/null && echo "roborefer OK"
+echo "$DEPTH_CHECKPOINT"; ls -l "$DEPTH_CHECKPOINT"
 ```
 
 ---
 
-## 9. 运行评测
+## 9. 运行评测（2 卡专用脚本）
+
+用 `run_eval_2gpu.sh`（GPU0 跑全部工具 ~0.9 卡，GPU1 跑推理；`NUM_GPUS=2 EVAL_GPUS=1` 已是默认）。
 
 ```bash
 eval "$(conda shell.bash hook)"
 conda activate spacetools-rl
-cd /path/to/SpaceTools/SpaceTools-RL
+cd "$REPO/SpaceTools-RL"
 ```
 
-### 9.1 全部 9 个 benchmark
+### 9.1 先跑最轻的 benchmark 验证能否跑通
 
 ```bash
-ROBOREFER_MODEL="$ROBOREFER_MODEL" \
-DEPTH_CHECKPOINT="$DEPTH_CHECKPOINT" \
-    bash examples/toolshed/run_eval.sh /path/to/SpaceTools/models/spacetools-ckpt
+bash examples/toolshed/run_eval_2gpu.sh "$REPO/models/spacetools-ckpt" blinkdepth
 ```
 
-### 9.2 只跑指定 benchmark
+### 9.2 跑通后，运行全部 9 个 benchmark
 
 ```bash
-# 例：只跑 robospatial + bopgrasp + blinkdepth
-bash examples/toolshed/run_eval.sh /path/to/SpaceTools/models/spacetools-ckpt \
-    robospatial bopgrasp blinkdepth
+bash examples/toolshed/run_eval_2gpu.sh "$REPO/models/spacetools-ckpt"
 ```
 
-benchmark key 对照：
+### 9.3 只跑指定 benchmark
 
-| benchmark key | 论文指标 |
-|---|---|
-| `robospatial` | RoboSpatial (VQA, Vacant, Overall) |
-| `reflocation`, `refplacement`, `refunseen` | RefSpatial (取平均) |
-| `blinkdepth` | BLINK Relative Depth |
-| `cvb2drelation` | CVBench 2D Relation |
-| `cvb3ddepth` | CVBench 3D Depth |
-| `boppose` | BOP-ask Pose |
-| `bopgrasp` | BOP-ask Grasp (MACE + SR) |
+```bash
+bash examples/toolshed/run_eval_2gpu.sh "$REPO/models/spacetools-ckpt" \
+    robospatial cvb2drelation cvb3ddepth
+```
 
----
+benchmark key：`robospatial` `reflocation` `refplacement` `refunseen`
+`blinkdepth` `cvb2drelation` `cvb3ddepth` `boppose` `bopgrasp`
 
-## 10. GPU 占用说明（重要）
-
-- 每个 Toolshed 工具 actor 会占用 GPU。以 8 卡节点为例，若起了 2 个 RoboRefer actor，
-  只剩 6 卡给推理。若评测脚本内部对 GPU 数有假设导致报错，需相应调整脚本里的
-  `n_gpus_per_node` 或工具 actor 数量。
-- 先打开 `examples/toolshed/run_eval.sh` 通读一遍，确认它默认起哪些工具、需要几张卡：
-  ```bash
-  less SpaceTools-RL/examples/toolshed/run_eval.sh
-  ```
-- 若在 SLURM 上跑，参考 `SpaceTools-RL/examples/toolshed/README.md` 里的 wrapper 示例。
+结果输出在 `$REPO/experiments/eval_v1_<ckpt名>_<时间戳>/`。
 
 ---
 
@@ -270,23 +231,25 @@ benchmark key 对照：
 
 | 现象 | 处理 |
 |---|---|
-| 子模块目录为空 | `git submodule update --init --recursive` |
-| `conda activate` 报错 | 先执行 `eval "$(conda shell.bash hook)"` |
-| sglang 子进程报 `libcudart.so.12 not found` | 检查步骤 8 的 `LD_LIBRARY_PATH` 是否设置 |
-| sglang 启动报 cudnn 版本低 | `pip install nvidia-cudnn-cu12==9.16.0.29`（flash-attn 装完后重装一次） |
-| numpy 版本冲突 | verl 需要 `numpy<2.0.0`；`setup_envs.sh` 已处理，若手动装了 toolshed 再 `pip install "numpy<2.0.0"` |
-| 多节点 Ray worker 报 libcudart 缺失 | 远程节点也要 `export LD_LIBRARY_PATH=...`（Ray worker 继承远程节点环境，不继承 head） |
+| `run conda init before conda activate` | 先执行 `eval "$(conda shell.bash hook)"` 再重跑脚本 |
+| `setup_envs.sh` 中途中断 | 初始化 conda 后重跑，幂等，会继续补装 |
+| flash-attn 编译报错 | 与 CUDA 版本无关，多为工具链问题；保存日志排查 |
+| sglang 子进程 `libcudart.so.12 not found` | 检查第 8 步 `LD_LIBRARY_PATH` |
+| sglang 报 cudnn 版本低 | `pip install nvidia-cudnn-cu12==9.16.0.29`（flash-attn 装完后重装一次） |
+| Ray 起不来 / 卡在分配 GPU | 用 `run_eval_2gpu.sh` 而非 `run_eval.sh`；确认没有别的进程占卡 |
+| 评测 OOM | 减少并发（脚本已保守配置）；确认 2 卡无其他负载 |
+| 工具环境缺失导致 toolshed 起不来 | 4 个 `spacetools-tool-*` 环境必须都建（第 5 步） |
 
 ---
 
 ## 一句话流程回顾
 
-1. `git clone --recurse-submodules`（或补 `git submodule update --init --recursive`）
-2. `bash setup_envs.sh rl`
-3. `bash install_flash_attn.sh rl` + 重装 cudnn
-4. `bash test_envs.sh`（看 rl 部分）
+1. `git clone`（自己的仓库，无需 submodule）
+2. `eval "$(conda shell.bash hook)"` 初始化 conda
+3. `bash setup_envs.sh rl`
+4. `bash install_flash_attn.sh rl` + 重装 cudnn
 5. 建 4 个工具环境（`setup_tool_env.sh`）
-6. 下 RoboRefer-8B-SFT + depth_pro.pt
-7. 下待评测 checkpoint
+6. 下 RoboRefer-8B-SFT + depth_pro.pt + 待评测 checkpoint
+7. 验证：`test_envs.sh` + 补测 flash-attn/sglang/工具环境
 8. 设 `ROBOREFER_MODEL` / `DEPTH_CHECKPOINT` / `LD_LIBRARY_PATH`
-9. `bash examples/toolshed/run_eval.sh <checkpoint> [benchmarks...]`
+9. `bash examples/toolshed/run_eval_2gpu.sh <ckpt> [benchmarks...]`
